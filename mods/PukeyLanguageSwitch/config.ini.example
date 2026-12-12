@@ -1,0 +1,27 @@
+; PukeyLanguageSwitch 配置文件模板
+; 首次启动游戏时若 config.ini 不存在，Mod 会自动按游戏当前语言生成 config.ini。
+; 如需手动配置，可复制本文件为 config.ini 并按需修改。
+
+; 原语言（重启游戏后默认恢复为此语言），常见值：zh-Hans / ja / en
+source_language=zh-Hans
+
+; 目标语言（按快捷键时与原语言来回切换），常见值：ja / en / zh-Hans
+target_language=ja
+
+; PC 键盘切换快捷键（UE4SS Key 枚举名，如 Q / F8 / OEM_THREE；留空表示禁用键盘热键）
+keyboard_key=Q
+
+; 手柄切换快捷键（UE FKey 名，默认左摇杆按下 Gamepad_LeftThumbstick；留空表示禁用手柄热键）
+gamepad_key=Gamepad_LeftThumbstick
+
+; 防抖窗口（毫秒，默认 200，避免快速连按抖动）
+debounce_ms=200
+
+; 系统设置菜单打开时忽略键盘快捷键（避免与 Q 键切换上一标签页冲突）
+ignore_keyboard_in_setting_menu=true
+
+; 是否启用游戏原生「系统设置 -> 语言」界面集成（false 则纯配置文件模式）
+enable_settings_ui_integration=true
+
+; 是否输出详细调试日志（排查问题时可设为 true）
+debug_log=false

@@ -33,6 +33,9 @@ __pycache__/
 *.log
 *.tmp
 
+# 运行时个人配置（仓库仅保留 config.ini.example）
+mods/**/config.ini
+
 # 系统与本地环境
 .DS_Store
 Thumbs.db
