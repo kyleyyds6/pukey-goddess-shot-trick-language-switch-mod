@@ -1,0 +1,39 @@
+# 构建与编译产物
+/build/
+/dist/
+/out/
+/bin/
+/obj/
+*.dll
+*.exe
+*.pdb
+*.lib
+*.exp
+*.obj
+*.ilk
+
+# Unreal Engine 游戏资源与解包文件
+*.pak
+*.ucas
+*.utoc
+*.uasset
+*.uexp
+*.ubulk
+*.locres
+*.locmeta
+
+# Python
+__pycache__/
+.venv/
+*.pyc
+
+# 压缩包、日志与临时文件
+*.zip
+*.7z
+*.log
+*.tmp
+
+# 系统与本地环境
+.DS_Store
+Thumbs.db
+.vs/

@@ -1,0 +1,29 @@
+schema: spec-driven
+
+context: |
+  语言：简体中文（zh-CN）。
+  本项目所有文档（包括 OpenSpec 产物 proposal.md、design.md、tasks.md、主规格/增量规格，以及 README 等项目文档）均须使用简体中文书写。
+  保留 OpenSpec 模板及校验器要求的英文结构性标记（如 ## ADDED Requirements、## MODIFIED Requirements、## REMOVED Requirements、## RENAMED Requirements、### Requirement:、#### Scenario:、WHEN、THEN、SHALL、MUST），标记后的名称与正文内容使用简体中文。
+  文件名、路径、命令、代码标识符及专有名词可保留英文原文。
+
+rules:
+  proposal:
+    - 所有内容使用简体中文书写。
+  specs:
+    - 需求名称、场景描述与验收说明使用简体中文书写；保留 OpenSpec 要求的英文结构性标记与 SHALL/MUST/WHEN/THEN 关键词。
+  design:
+    - 所有架构说明、方案对比与设计细节使用简体中文书写。
+  tasks:
+    - 所有任务描述与验收标准使用简体中文书写。
+
+# Per-operation guidance (optional)
+# Add advisory guidance for how apply and archive work should be conducted.
+# This is separate from artifact rules above.
+# Example:
+#   operations:
+#     apply:
+#       guidance:
+#         - Keep test summaries concise
+#     archive:
+#       guidance:
+#         - Summarize the archive outcome before finishing
