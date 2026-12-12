@@ -40,3 +40,11 @@
 - [x] 7.1 完成 `main.lua` 模块生命周期编排（配置加载 → 语言桥接初始化与原语言恢复 → 对话捕获、热键输入与设置页集成注册），通过离线语法检查与实机启动日志验证无加载错误或重复注册
 - [x] 7.2 编写面向玩家的中文 `README.md`（包含 UE 5.8 对应 UE4SS 安装步骤、禁用冲突默认 Mod 的说明、一键部署与卸载回滚指引、`config.ini` 参数与自定义键位表、Steam Input 排查建议），核对所有路径与配置键名与实现完全一致
 - [x] 7.3 执行完整端到端实机验收（覆盖：首次启动生成配置、系统设置页修改原/目标语言、标题/探索/对战界面 `Q` 与 `L3` 切语言、对话展开中与展开后往返切语言、设置页按 `Q` 无冲突、重启恢复原语言、以及卸载回滚），确认 `specs/` 中全部场景均符合预期
+
+## 8. 进游后与过场聊天语言切换失效修复与回归验收
+
+- [x] 8.1 扩展 `tools/inspect_runtime.lua` 增加进游后与过场聊天现场快照能力（采集当前活跃世界的 `PlayerController` 与 `IsInputKeyDown` 状态、`BCS_InputLockSubsystem` 状态、`IsSettingMenuOpen()` 与所有 `WB_Setting` 实例可见性、全部 `BCS_DialogueSubsystem` 实例状态，以及 `WB_SharedDialogue` / `WB_CommonDialogue*` / Chobi 过场漫画等所有可见对话控件与控件树），并在正式游玩与过场聊天场景实机运行采集 `UE4SS.log` 锁定全部根因
+- [x] 8.2 在 `settings_ui.lua` 实现原生设置修改原语言与当前目标语言冲突时的自动互换保护（将 `target_language` 自动互换为旧 `source_language` 或默认不同支持语言并持久化至 `config.ini`），补充离线 Lua 单元测试验证
+- [x] 8.3 修复 `input_manager.lua` 跨地图与过场聊天期间的输入响应问题（修正 `is_setting_menu_active()` 对隐藏/缓存 `WB_Setting` 实例的误拦截、跨 `LoadMap` 刷新有效活跃世界本地 `PlayerController`，并结合 8.1 实机日志处理过场聊天期间 `Q` / `L3` 的任何输入阻断与拦截诊断日志），补充离线单测验证
+- [x] 8.4 升级 `dialogue_refresher.lua` 遍历全部 `BCS_DialogueSubsystem` 实例定位当前活跃世界，并基于 8.1 实机采集结果补全过场聊天与漫画式演出对话框（`WB_CommonDialogue*`、`WB_SharedDialogue`、Chobi 过场控件等）的原地文本与字体刷新逻辑，补充离线单测验证
+- [x] 8.5 重新部署 Mod 并完成进游后与过场聊天专项实机回归验收（覆盖：系统设置将原语言改为与原目标语言相同时自动互换、切入主游戏关卡与过场聊天后按 `Q` / `L3` 正常切换并原地刷新过场台词与字体、无误拦截或闪退），确认通过后更新仓库提交与远端推送

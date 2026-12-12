@@ -1,15 +1,16 @@
--- 运行时反射校准脚本（Phase 2 / Task 2.1 & 2.2）
--- 启动 3 秒后与按 F10 严格只读采集：
---   1. Default__BCS_DeveloperSettings_UserSettings.SupportedLanguages 全部语言条目
---   2. /Script/LocalizeSystem.* 全部类、结构体、函数签名，以及 Default__BCS_DeveloperSettings_LocalizedText
---   3. 全量搜索 PreviewLanguage / ShowChoiceDialogueText / OnCultureChanged / LocalizeText 等函数归属
---   4. 活跃 WB_Setting_C 的 LanguageButtons 文案、LanguageColumns 与 ViewModel 状态
---   5. 活跃 BCS_DialogueSubsystem / 对话控件 / 分支选项控件状态
--- 按 F11（手动触发，供 Task 2.2 校准）：
---   实测 PreviewLanguage（若存在）与 SetLanguageByIndex 对当前显示文化、对话 FText 及磁盘配置的影响，再按一次切回原索引。
+-- 运行时反射探查与过场聊天现场诊断脚本（Phase 2 & Phase 8 / Task 8.1）
+-- 操作方式：
+--   - 游戏启动 3 秒后自动采集一次基线状态
+--   - 进入正式游戏或过场聊天演出时按 F10 采集完整现场快照（不与 UE 全屏键 F11 冲突）：
+--       1. 全部 PlayerController（含 IsLocalPlayerController、PlayerInput、IsInputKeyDown(Q/L3)）
+--       2. BCS_InputLockSubsystem 反射结构与运行期锁定状态
+--       3. BCS_UserSettingsSubsystem.IsSettingMenuOpen() 与全部 WB_Setting 实例的 IsInViewport/IsVisible/Visibility
+--       4. 全部世界中的 BCS_DialogueSubsystem 实例状态（排查跨图多 WorldSubsystem）
+--       5. 所有当前位于视口中的运行期 UserWidget 清单，以及过场/对话/漫画控件类 Schema 与可见 TextBlock 内容
+--   - 按 F9 采集轻量现场快照（仅输入、设置页可见性、所有对话子系统与视口内对话/过场控件）
 
 local TAG = "[PukeyInspect]"
-local MAX_ARRAY_ITEMS = 64
+local MAX_WIDGET_DEPTH = 12
 
 local function log(fmt, ...)
     local argc = select("#", ...)
@@ -104,7 +105,38 @@ local function format_safe_value(v)
     return tostring(v)
 end
 
--- 严格按 FProperty 类型分流，避免非安全 C++ 强转
+local function safe_is_a(obj, target_class)
+    if not is_valid_uobj(obj) or not is_valid_uobj(target_class) then
+        return false
+    end
+    local ok, res = pcall(function()
+        return obj:IsA(target_class)
+    end)
+    return ok and res == true
+end
+
+local CachedClasses = {}
+local function get_cached_class(path)
+    local c = CachedClasses[path]
+    if c == nil then
+        c = StaticFindObject(path)
+        CachedClasses[path] = c or false
+    end
+    return c or nil
+end
+
+local function make_fname(name)
+    if _G.FName == nil then
+        return nil
+    end
+    if _G.EFindName ~= nil and _G.EFindName.FNAME_Add ~= nil then
+        local ok_a, fn_a = pcall(_G.FName, name, _G.EFindName.FNAME_Add)
+        if ok_a and fn_a ~= nil then return fn_a end
+    end
+    local ok, fn = pcall(_G.FName, name)
+    return ok and fn or nil
+end
+
 local function describe_property(prop, depth)
     depth = depth or 0
     local pname = safe_fname(prop)
@@ -125,59 +157,45 @@ local function describe_property(prop, depth)
             pcall(function()
                 if prop.GetPropertyClass then
                     local inner_cls = prop:GetPropertyClass()
-                    if is_valid_uobj(inner_cls) then
-                        extra = " -> " .. safe_fname(inner_cls)
-                    end
+                    if is_valid_uobj(inner_cls) then extra = " -> " .. safe_fname(inner_cls) end
                 end
             end)
         elseif pclass == "StructProperty" then
             pcall(function()
                 if prop.GetStruct then
                     local st = prop:GetStruct()
-                    if is_valid_uobj(st) then
-                        extra = " -> Struct:" .. safe_fname(st)
-                    end
+                    if is_valid_uobj(st) then extra = " -> Struct:" .. safe_fname(st) end
                 end
             end)
         elseif pclass == "ArrayProperty" then
             pcall(function()
                 if prop.GetInner then
                     local inner = prop:GetInner()
-                    if inner then
-                        extra = " -> Inner:" .. describe_property(inner, depth + 1)
-                    end
+                    if inner then extra = " -> Inner:" .. describe_property(inner, depth + 1) end
                 end
             end)
         elseif pclass == "EnumProperty" then
             pcall(function()
                 if prop.GetEnum then
                     local en = prop:GetEnum()
-                    if is_valid_uobj(en) then
-                        extra = " -> Enum:" .. safe_fname(en)
-                    end
+                    if is_valid_uobj(en) then extra = " -> Enum:" .. safe_fname(en) end
                 end
             end)
         end
     end
 
-    return string.format("%s (%s @ %s%s)", pname, pclass, offset, extra), pclass
+    return string.format("%s (%s @ %s%s)", pname, pclass, offset, extra)
 end
 
 local function describe_function(func)
     local fname = safe_full_name(func)
     local params = {}
-    local flags_str = ""
-    pcall(function()
-        if func.GetFunctionFlags then
-            flags_str = string.format(" [flags=0x%X]", func:GetFunctionFlags())
-        end
-    end)
     pcall(function()
         func:ForEachProperty(function(prop)
             params[#params + 1] = describe_property(prop, 0)
         end)
     end)
-    return string.format("%s%s ( %s )", fname, flags_str, table.concat(params, "; "))
+    return string.format("%s ( %s )", fname, table.concat(params, "; "))
 end
 
 local function dump_struct_schema(uobj_or_struct, label)
@@ -213,345 +231,306 @@ local function dump_struct_schema(uobj_or_struct, label)
     end)
 end
 
-local function dump_supported_languages()
-    log("============================================================")
-    log("CALIBRATION 1: SupportedLanguages (Default__BCS_DeveloperSettings_UserSettings)")
-    log("============================================================")
-
-    local cdo = StaticFindObject("/Script/Bacchus.Default__BCS_DeveloperSettings_UserSettings")
-    if not is_valid_uobj(cdo) then
-        log("  [MISS] Default__BCS_DeveloperSettings_UserSettings not found; trying FindFirstOf...")
-        cdo = FindFirstOf("BCS_DeveloperSettings_UserSettings")
+local function utf8_truncate(str, max_chars)
+    if type(str) ~= "string" or str == "" then
+        return ""
     end
-    if not is_valid_uobj(cdo) then
-        log("  [MISS] BCS_DeveloperSettings_UserSettings CDO unavailable")
-        return nil
+    local limit = tonumber(max_chars) or 60
+    if type(utf8) == "table" and type(utf8.offset) == "function" then
+        local ok, byte_pos = pcall(utf8.offset, str, limit + 1)
+        if ok and byte_pos then
+            return str:sub(1, byte_pos - 1)
+        elseif ok then
+            return str
+        end
     end
+    local out = {}
+    for ch in str:gmatch("[%z\1-\127\194-\244][\128-\191]*") do
+        if #out >= limit then break end
+        out[#out + 1] = ch
+    end
+    return table.concat(out)
+end
 
-    log("  CDO: %s", safe_full_name(cdo))
-    local results = {}
+local function dump_widget_texts(widget, depth, visited, out_lines)
+    if not is_valid_uobj(widget) or depth > MAX_WIDGET_DEPTH then
+        return
+    end
+    local full = safe_full_name(widget)
+    if visited[full] then
+        return
+    end
+    visited[full] = true
+
+    local PanelClass = get_cached_class("/Script/UMG.PanelWidget")
+    local ContentClass = get_cached_class("/Script/UMG.ContentWidget")
+    local TextBlockClass = get_cached_class("/Script/UMG.TextBlock")
+    local RichTextClass = get_cached_class("/Script/UMG.RichTextBlock")
+    local UserWidgetClass = get_cached_class("/Script/UMG.UserWidget")
+
+    local vis = "?"
     pcall(function()
-        local langs = cdo.SupportedLanguages
-        if langs then
-            langs:ForEach(function(arr_idx, elem)
-                if arr_idx <= MAX_ARRAY_ITEMS then
-                    local item = elem:get()
-                    local culture = format_safe_value(item.CultureName)
-                    local display = format_safe_value(item.DisplayName)
-                    local steam = format_safe_value(item.SteamLanguage)
-                    log("  [%d] (0-based=%d) CultureName='%s' | DisplayName='%s' | SteamLanguage='%s'",
-                        arr_idx, arr_idx - 1, culture, display, steam)
-                    results[#results + 1] = {
-                        index0 = arr_idx - 1,
-                        culture = culture,
-                        display = display,
-                        steam = steam,
-                    }
-                end
-            end)
-        else
-            log("  SupportedLanguages property is nil")
-        end
+        if widget.GetVisibility then vis = tostring(widget:GetVisibility()) end
     end)
-    log("  Total SupportedLanguages = %d", #results)
 
-    -- 同时读取当前生效文化与索引
-    local sub = FindFirstOf("BCS_UserSettingsSubsystem")
-    if is_valid_uobj(sub) then
-        log("  BCS_UserSettingsSubsystem: %s", safe_full_name(sub))
-        pcall(function() log("    GetCurrentLanguageIndex() = %s", tostring(sub:GetCurrentLanguageIndex())) end)
-        pcall(function() log("    GetDefaultCulture()       = %s", format_safe_value(sub:GetDefaultCulture())) end)
-        pcall(function() log("    IsSettingMenuOpen()       = %s", tostring(sub:IsSettingMenuOpen())) end)
-        pcall(function() log("    IsGameMenuOpen()          = %s", tostring(sub:IsGameMenuOpen())) end)
-    end
-
-    local intl = StaticFindObject("/Script/Engine.Default__KismetInternationalizationLibrary")
-    if is_valid_uobj(intl) then
+    if safe_is_a(widget, TextBlockClass) or safe_is_a(widget, RichTextClass) then
         pcall(function()
-            log("  KismetInternationalizationLibrary:GetCurrentCulture()  = %s", format_safe_value(intl:GetCurrentCulture()))
-            log("  KismetInternationalizationLibrary:GetCurrentLanguage() = %s", format_safe_value(intl:GetCurrentLanguage()))
-        end)
-    end
-
-    return results
-end
-
-local function dump_localize_system_and_target_functions()
-    log("============================================================")
-    log("CALIBRATION 2: /Script/LocalizeSystem & Global Symbol Search")
-    log("============================================================")
-
-    local loc_cdo = StaticFindObject("/Script/Bacchus.Default__BCS_DeveloperSettings_LocalizedText")
-    if is_valid_uobj(loc_cdo) then
-        log("  Default__BCS_DeveloperSettings_LocalizedText: %s", safe_full_name(loc_cdo))
-        pcall(function()
-            local arr = loc_cdo.LocalizeTextDataAsset
-            if arr then
-                arr:ForEach(function(i, elem)
-                    log("    LocalizeTextDataAsset[%d] = %s", i, format_safe_value(elem:get()))
-                end)
-            end
-        end)
-    end
-
-    local loc_sub = FindFirstOf("BCS_LocalizedTextSubsystem")
-    if is_valid_uobj(loc_sub) then
-        log("  Live BCS_LocalizedTextSubsystem: %s", safe_full_name(loc_sub))
-        pcall(function()
-            log("    LocalizedTextDataTable = %s", format_safe_value(loc_sub.LocalizedTextDataTable))
-        end)
-    end
-
-    local loc_objs = {}
-    local target_funcs = {}
-    local choice_classes = {}
-
-    if type(_G.ForEachUObject) == "function" then
-        ForEachUObject(function(obj)
-            if not is_valid_uobj(obj) then return end
-            local fn = safe_full_name(obj)
-            if fn:match("^Class /Script/LocalizeSystem%.")
-                or fn:match("^ScriptStruct /Script/LocalizeSystem%.")
-                or fn:match("^Enum /Script/LocalizeSystem%.")
-            then
-                loc_objs[#loc_objs + 1] = { name = fn, obj = obj }
-            elseif fn:match("^Function ") then
-                if fn:find("PreviewLanguage", 1, true)
-                    or fn:find("ShowChoiceDialogueText", 1, true)
-                    or fn:find("OnCultureChanged", 1, true)
-                    or fn:find("SetLanguage", 1, true)
-                    or fn:find("LocalizeText", 1, true)
-                    or fn:find("GetLocalizedText", 1, true)
-                    or fn:find("HandleLanguage", 1, true)
-                    or fn:find("ChoiceDialogue", 1, true)
-                then
-                    target_funcs[#target_funcs + 1] = { name = fn, obj = obj }
-                end
-            elseif (fn:match("^Class /Script/Bacchus%.") or fn:match("^WidgetBlueprintGeneratedClass "))
-                and (fn:find("Choice", 1, true) or fn:find("Dialogue", 1, true))
-            then
-                choice_classes[#choice_classes + 1] = { name = fn, obj = obj }
-            end
-        end)
-    end
-
-    local by_name = function(a, b) return a.name < b.name end
-    table.sort(loc_objs, by_name)
-    table.sort(target_funcs, by_name)
-    table.sort(choice_classes, by_name)
-
-    log("  --- /Script/LocalizeSystem objects (%d) ---", #loc_objs)
-    for _, item in ipairs(loc_objs) do
-        dump_struct_schema(item.obj, item.name)
-    end
-
-    log("  --- Global target functions (%d) ---", #target_funcs)
-    for _, item in ipairs(target_funcs) do
-        log("    FUNC: %s", describe_function(item.obj))
-    end
-
-    log("  --- Choice / Dialogue classes (%d) ---", #choice_classes)
-    for _, item in ipairs(choice_classes) do
-        if item.name:find("Choice", 1, true) or item.name:find("WB_MainGame_Dialogue", 1, true) or item.name:find("WB_Dialogue", 1, true) then
-            dump_struct_schema(item.obj, item.name)
-        else
-            log("    * %s", item.name)
-        end
-    end
-end
-
-local function dump_live_dialogue_and_setting_details()
-    log("============================================================")
-    log("CALIBRATION 3: Live Dialogue & WB_Setting Details")
-    log("============================================================")
-
-    local dsub = FindFirstOf("BCS_DialogueSubsystem")
-    if is_valid_uobj(dsub) then
-        log("  Live BCS_DialogueSubsystem: %s", safe_full_name(dsub))
-        pcall(function() log("    IsDialogueVisible() = %s", tostring(dsub:IsDialogueVisible())) end)
-        pcall(function() log("    IsWaitingForNext()  = %s", tostring(dsub:IsWaitingForNext())) end)
-        pcall(function() log("    GetDialogueRequestId() = %s", tostring(dsub:GetDialogueRequestId())) end)
-        pcall(function() log("    CurrentDialogueText = '%s'", format_safe_value(dsub.CurrentDialogueText)) end)
-        pcall(function()
-            local req = dsub:GetCurrentDialogueRequest()
-            if req then
-                log("    CurrentDialogueRequest: RequestID=%s, Speaker=%s, Style=%s, Text='%s'",
-                    tostring(req.RequestID),
-                    format_safe_value(req.Speaker),
-                    tostring(req.Style),
-                    format_safe_value(req.Text)
+            local t = widget:GetText()
+            local s = format_safe_value(t)
+            if s ~= "" then
+                out_lines[#out_lines + 1] = string.format(
+                    "%s- %s [%s] vis=%s text='%s'",
+                    string.rep("  ", depth),
+                    safe_fname(widget),
+                    safe_class_name(widget),
+                    vis,
+                    utf8_truncate(s:gsub("\n", "\\n"), 50)
                 )
             end
         end)
     end
 
-    local settings_list = FindAllOf("BCS_SettingMenuWidget")
-    if settings_list and #settings_list > 0 then
-        for i, w in ipairs(settings_list) do
-            if is_valid_uobj(w) then
-                log("  [WB_Setting %d] %s", i, safe_full_name(w))
-                pcall(function() log("    GetCurrentTab() = %s", tostring(w:GetCurrentTab())) end)
-                pcall(function() log("    LanguageColumns = %s", tostring(w.LanguageColumns)) end)
-                pcall(function() log("    LanguageButtonClass = %s", format_safe_value(w.LanguageButtonClass)) end)
-                pcall(function() log("    LanguageButtonPanel = %s", format_safe_value(w.LanguageButtonPanel)) end)
-                pcall(function()
-                    local vm = w:GetSettingViewModel()
-                    if is_valid_uobj(vm) then
-                        log("    ViewModel: %s, HasPendingChanges=%s, LangIdx(item=9)=%s",
-                            safe_full_name(vm),
-                            tostring(vm:HasPendingChanges()),
-                            tostring(vm:GetSelectedIndex(9))
-                        )
+    if safe_is_a(widget, PanelClass) then
+        pcall(function()
+            local count = widget:GetChildrenCount()
+            if type(count) == "number" and count > 0 then
+                for i = 0, math.min(count - 1, 64) do
+                    local child = widget:GetChildAt(i)
+                    if is_valid_uobj(child) then
+                        dump_widget_texts(child, depth + 1, visited, out_lines)
                     end
-                end)
-                pcall(function()
-                    local btns = w.LanguageButtons
-                    if btns then
-                        btns:ForEach(function(bidx, belem)
-                            local btn = belem:get()
-                            if is_valid_uobj(btn) then
-                                local txt = "?"
-                                local sel = "?"
-                                pcall(function()
-                                    if is_valid_uobj(btn.NavText) then
-                                        txt = format_safe_value(btn.NavText:GetText())
-                                    elseif btn.ComponentText then
-                                        txt = format_safe_value(btn.ComponentText)
-                                    end
-                                end)
-                                pcall(function() sel = tostring(btn:IsChoiceSelected()) end)
-                                log("    LanguageButtons[%d] (0-based=%d): text='%s' selected=%s",
-                                    bidx, bidx - 1, txt, sel)
-                            end
-                        end)
-                    end
-                end)
+                end
             end
-        end
-    else
-        log("  (当前无活跃 WB_Setting 实例)")
+        end)
+    elseif safe_is_a(widget, ContentClass) then
+        pcall(function()
+            local content = widget:GetContent()
+            if is_valid_uobj(content) then
+                dump_widget_texts(content, depth + 1, visited, out_lines)
+            end
+        end)
     end
 
-    -- 同时检查当前活体对话文本控件
-    local dw_list = FindAllOf("BCS_DialogueTextWidget")
-    if dw_list and #dw_list > 0 then
-        for i, dw in ipairs(dw_list) do
-            if is_valid_uobj(dw) then
-                local t1 = ""
-                local t20 = ""
-                local t21 = ""
-                pcall(function() if is_valid_uobj(dw.TextBlock_1Line) then t1 = format_safe_value(dw.TextBlock_1Line:GetText()) end end)
-                pcall(function() if is_valid_uobj(dw.TextBlock_2Line_0) then t20 = format_safe_value(dw.TextBlock_2Line_0:GetText()) end end)
-                pcall(function() if is_valid_uobj(dw.TextBlock_2Line_1) then t21 = format_safe_value(dw.TextBlock_2Line_1:GetText()) end end)
-                log("  [BCS_DialogueTextWidget %d] %s | 1Line='%s' | 2Line0='%s' | 2Line1='%s'",
-                    i, safe_full_name(dw), t1, t20, t21)
+    if safe_is_a(widget, UserWidgetClass) then
+        pcall(function()
+            local wt = widget.WidgetTree
+            if is_valid_uobj(wt) and is_valid_uobj(wt.RootWidget) then
+                dump_widget_texts(wt.RootWidget, depth + 1, visited, out_lines)
             end
-        end
+        end)
     end
 end
 
-local function run_calibration_dump(reason)
-    log(">>>>> START CALIBRATION INSPECTION (reason=%s) <<<<<", tostring(reason))
-    safe_call(dump_supported_languages)
-    safe_call(dump_localize_system_and_target_functions)
-    safe_call(dump_live_dialogue_and_setting_details)
-    log(">>>>> END CALIBRATION INSPECTION <<<<<")
-end
+local function dump_section_input_and_locks()
+    log("============================================================")
+    log("CUTSCENE SNAPSHOT 1: PlayerControllers, InputLocks & Settings Menu")
+    log("============================================================")
 
--- 可选手动探针（仅当按 F11 时触发）：测试 SetLanguageByIndex 与 FText 实时变化
-local probe_original_index = nil
-local function run_language_switch_probe()
-    log(">>>>> START F11 LANGUAGE SWITCH PROBE <<<<<")
+    -- 1. BCS_UserSettingsSubsystem & WB_Setting 可见性
     local sub = FindFirstOf("BCS_UserSettingsSubsystem")
-    local cdo = StaticFindObject("/Script/Bacchus.Default__BCS_DeveloperSettings_UserSettings")
-    local intl = StaticFindObject("/Script/Engine.Default__KismetInternationalizationLibrary")
-    local dsub = FindFirstOf("BCS_DialogueSubsystem")
-
-    if not is_valid_uobj(sub) or not is_valid_uobj(cdo) then
-        log("  [ABORT] BCS_UserSettingsSubsystem or DeveloperSettings CDO not ready")
-        return
+    if is_valid_uobj(sub) then
+        log("  BCS_UserSettingsSubsystem: %s", safe_full_name(sub))
+        pcall(function() log("    GetCurrentLanguageIndex() = %s", tostring(sub:GetCurrentLanguageIndex())) end)
+        pcall(function() log("    IsSettingMenuOpen()       = %s", tostring(sub:IsSettingMenuOpen())) end)
+        pcall(function() log("    IsGameMenuOpen()          = %s", tostring(sub:IsGameMenuOpen())) end)
     end
 
-    local count = 0
-    local cultures = {}
-    pcall(function()
-        cdo.SupportedLanguages:ForEach(function(i, elem)
-            count = count + 1
-            cultures[i - 1] = format_safe_value(elem:get().CultureName)
-        end)
-    end)
-
-    local cur = sub:GetCurrentLanguageIndex()
-    if probe_original_index == nil then
-        probe_original_index = cur
+    local setting_widgets = FindAllOf("BCS_SettingMenuWidget")
+    log("  BCS_SettingMenuWidget instances: %d", setting_widgets and #setting_widgets or 0)
+    if setting_widgets then
+        for i, w in ipairs(setting_widgets) do
+            if is_valid_uobj(w) then
+                local in_vp, is_vis, vis = "?", "?", "?"
+                pcall(function() in_vp = tostring(w:IsInViewport()) end)
+                pcall(function() is_vis = tostring(w:IsVisible()) end)
+                pcall(function() vis = tostring(w:GetVisibility()) end)
+                log("    [%d] %s | IsInViewport=%s | IsVisible=%s | Visibility=%s",
+                    i, safe_full_name(w), in_vp, is_vis, vis)
+            end
+        end
     end
 
-    local target_idx
-    if cur == probe_original_index then
-        -- 优先挑一个不同语言（若原语言非 0 则 0，否则 1）
-        target_idx = (cur == 0) and 1 or 0
-        if target_idx >= count then target_idx = cur end
-    else
-        target_idx = probe_original_index
+    -- 2. BCS_InputLockSubsystem Schema & Live Instances
+    local lock_cls = StaticFindObject("/Script/Bacchus.BCS_InputLockSubsystem")
+    if is_valid_uobj(lock_cls) then
+        dump_struct_schema(lock_cls, "/Script/Bacchus.BCS_InputLockSubsystem")
+    end
+    local lock_subs = FindAllOf("BCS_InputLockSubsystem")
+    log("  BCS_InputLockSubsystem instances: %d", lock_subs and #lock_subs or 0)
+    if lock_subs then
+        for i, ls in ipairs(lock_subs) do
+            if is_valid_uobj(ls) then
+                log("    [%d] %s", i, safe_full_name(ls))
+                pcall(function()
+                    if ls.IsInputLocked then log("      IsInputLocked() = %s", tostring(ls:IsInputLocked())) end
+                end)
+            end
+        end
     end
 
-    local before_culture = is_valid_uobj(intl) and format_safe_value(intl:GetCurrentCulture()) or "?"
-    local before_dlg = is_valid_uobj(dsub) and format_safe_value(dsub.CurrentDialogueText) or "?"
-    log("  BEFORE: idx=%d (%s), Culture='%s', CurrentDialogueText='%s'",
-        cur, tostring(cultures[cur]), before_culture, before_dlg)
+    -- 3. 全部 PlayerController 状态与 Q / L3 键位读取
+    local fkey_q = make_fname("Q") and { KeyName = make_fname("Q") } or nil
+    local fkey_l3 = make_fname("Gamepad_LeftThumbstick") and { KeyName = make_fname("Gamepad_LeftThumbstick") } or nil
 
-    local ok, err = pcall(function()
-        sub:SetLanguageByIndex(target_idx)
-    end)
-    log("  SetLanguageByIndex(%d -> %s): ok=%s err=%s",
-        target_idx, tostring(cultures[target_idx]), tostring(ok), tostring(err))
-
-    local after_idx = sub:GetCurrentLanguageIndex()
-    local after_culture = is_valid_uobj(intl) and format_safe_value(intl:GetCurrentCulture()) or "?"
-    local after_dlg = is_valid_uobj(dsub) and format_safe_value(dsub.CurrentDialogueText) or "?"
-    local after_req_txt = "?"
-    if is_valid_uobj(dsub) then
-        pcall(function()
-            after_req_txt = format_safe_value(dsub:GetCurrentDialogueRequest().Text)
-        end)
+    local pcs = FindAllOf("PlayerController")
+    log("  PlayerController instances: %d", pcs and #pcs or 0)
+    if pcs then
+        for i, pc in ipairs(pcs) do
+            if is_valid_uobj(pc) then
+                local is_local, has_pi, world_name = "?", "?", "?"
+                local q_down, l3_down, l3_time = "?", "?", "?"
+                pcall(function() is_local = tostring(pc:IsLocalPlayerController()) end)
+                pcall(function() has_pi = tostring(is_valid_uobj(pc.PlayerInput)) end)
+                pcall(function()
+                    local w = pc:GetWorld()
+                    world_name = is_valid_uobj(w) and safe_full_name(w) or "<nil>"
+                end)
+                if fkey_q then
+                    pcall(function() q_down = tostring(pc:IsInputKeyDown(fkey_q)) end)
+                end
+                if fkey_l3 then
+                    pcall(function() l3_down = tostring(pc:IsInputKeyDown(fkey_l3)) end)
+                    pcall(function() l3_time = tostring(pc:GetInputKeyTimeDown(fkey_l3)) end)
+                end
+                log("    [%d] %s | local=%s | hasPlayerInput=%s | world=%s | Q=%s | L3=%s (time=%s)",
+                    i, safe_full_name(pc), is_local, has_pi, world_name, q_down, l3_down, l3_time)
+            end
+        end
     end
-    log("  AFTER:  idx=%d (%s), Culture='%s', CurrentDialogueText='%s', CurrentDialogueRequest.Text='%s'",
-        after_idx, tostring(cultures[after_idx]), after_culture, after_dlg, after_req_txt)
-    log("  提示：再次按 F11 可切回初始索引 %d (%s)", probe_original_index, tostring(cultures[probe_original_index]))
-    log(">>>>> END F11 LANGUAGE SWITCH PROBE <<<<<")
 end
 
-local seen_setting_widgets = {}
+local function dump_section_all_dialogue_subsystems()
+    log("============================================================")
+    log("CUTSCENE SNAPSHOT 2: All BCS_DialogueSubsystem Instances")
+    log("============================================================")
 
-if type(_G.ExecuteInGameThread) == "function" then
-    log("校准探查脚本已加载：3 秒后自动只读采集；按 F10 再次采集；按 F11 测试 SetLanguageByIndex 实时刷新与持久化行为。")
-
-    if type(_G.ExecuteWithDelay) == "function" then
-        ExecuteWithDelay(3000, function()
-            ExecuteInGameThread(function()
-                run_calibration_dump("startup_delay_3s")
-            end)
-        end)
+    local subs = FindAllOf("BCS_DialogueSubsystem")
+    log("  Total BCS_DialogueSubsystem instances: %d", subs and #subs or 0)
+    if subs then
+        for i, dsub in ipairs(subs) do
+            if is_valid_uobj(dsub) then
+                local vis, wait_next, req_id, cur_txt, req_txt = "?", "?", "?", "", ""
+                pcall(function() vis = tostring(dsub:IsDialogueVisible()) end)
+                pcall(function() wait_next = tostring(dsub:IsWaitingForNext()) end)
+                pcall(function() req_id = tostring(dsub:GetDialogueRequestId()) end)
+                pcall(function() cur_txt = format_safe_value(dsub.CurrentDialogueText) end)
+                pcall(function()
+                    local req = dsub:GetCurrentDialogueRequest()
+                    if req then req_txt = format_safe_value(req.Text) end
+                end)
+                log("  [%d] %s", i, safe_full_name(dsub))
+                log("      IsDialogueVisible=%s | IsWaitingForNext=%s | RequestId=%s", vis, wait_next, req_id)
+                log("      CurrentDialogueText='%s' | Request.Text='%s'",
+                    cur_txt:gsub("\n", "\\n"), req_txt:gsub("\n", "\\n"))
+            end
+        end
     end
+end
 
-    if type(_G.NotifyOnNewObject) == "function" then
-        pcall(function()
-            NotifyOnNewObject("/Script/UMG.UserWidget", function(widget)
-                local cn = safe_class_name(widget)
-                if cn:find("WB_Setting.WB_Setting_C", 1, true) then
-                    local fn = safe_full_name(widget)
-                    if not seen_setting_widgets[fn] then
-                        seen_setting_widgets[fn] = true
-                        log("检测到新建 WB_Setting_C 实例: %s，500ms 后自动抓取详情...", fn)
-                        if type(_G.ExecuteWithDelay) == "function" then
-                            ExecuteWithDelay(500, function()
-                                ExecuteInGameThread(function()
-                                    safe_call(dump_live_dialogue_and_setting_details)
-                                end)
-                            end)
+local function dump_section_viewport_and_cutscene_widgets(include_schemas)
+    log("============================================================")
+    log("CUTSCENE SNAPSHOT 3: Active Viewport & Cutscene/Dialogue Widgets")
+    log("============================================================")
+
+    local dumped_classes = {}
+    local widgets = FindAllOf("UserWidget")
+    local runtime_in_vp = 0
+    local dialogue_related = 0
+
+    if widgets then
+        for _, w in ipairs(widgets) do
+            if is_valid_uobj(w) then
+                local fn = safe_full_name(w)
+                if not fn:match("^[^ ]+ /Game/") and not fn:match("Default__") then
+                    local cn = safe_class_name(w)
+                    local in_vp, is_vis, vis = false, false, "?"
+                    pcall(function() in_vp = w:IsInViewport() == true end)
+                    pcall(function() is_vis = w:IsVisible() == true end)
+                    pcall(function() vis = tostring(w:GetVisibility()) end)
+
+                    local lower_cn = cn:lower()
+                    local is_interesting = lower_cn:find("dialogue", 1, true)
+                        or lower_cn:find("comic", 1, true)
+                        or lower_cn:find("chobi", 1, true)
+                        or lower_cn:find("talk", 1, true)
+                        or lower_cn:find("choice", 1, true)
+                        or lower_cn:find("choise", 1, true)
+                        or lower_cn:find("story", 1, true)
+                        or lower_cn:find("event", 1, true)
+                        or lower_cn:find("ending", 1, true)
+                        or lower_cn:find("tutorial", 1, true)
+
+                    if in_vp then
+                        runtime_in_vp = runtime_in_vp + 1
+                        log("  [IN_VIEWPORT %d] %s | class=%s | IsVisible=%s | vis=%s",
+                            runtime_in_vp, fn, cn, tostring(is_vis), vis)
+                    end
+
+                    if is_interesting and (in_vp or is_vis) then
+                        dialogue_related = dialogue_related + 1
+                        if include_schemas and not dumped_classes[cn] then
+                            dumped_classes[cn] = true
+                            dump_struct_schema(w, cn)
+                        end
+                        local texts = {}
+                        dump_widget_texts(w, 2, {}, texts)
+                        if #texts > 0 then
+                            log("    [VISIBLE TEXTS in %s] (%d items):", safe_fname(w), #texts)
+                            for _, line in ipairs(texts) do
+                                log("    %s", line)
+                            end
                         end
                     end
                 end
+            end
+        end
+    end
+
+    log("  Summary: runtime_in_viewport=%d, dialogue_or_cutscene_widgets=%d", runtime_in_vp, dialogue_related)
+
+    -- 专门补充输出所有运行期 BCS_DialogueTextWidget 的 Goal Text / Goal String / IsShow
+    local dws = FindAllOf("BCS_DialogueTextWidget")
+    if dws then
+        log("  --- Runtime BCS_DialogueTextWidget details ---")
+        for i, dw in ipairs(dws) do
+            if is_valid_uobj(dw) then
+                local fn = safe_full_name(dw)
+                if not fn:match("^[^ ]+ /Game/") then
+                    local is_show, gstr, gtxt, cnt, use2, t1 = "?", "", "", "?", "?", ""
+                    pcall(function() is_show = tostring(dw.IsShow) end)
+                    pcall(function() gstr = format_safe_value(dw["Goal String"]) end)
+                    pcall(function() gtxt = format_safe_value(dw["Goal Text"]) end)
+                    pcall(function() cnt = tostring(dw["Current String Count"]) end)
+                    pcall(function() use2 = tostring(dw.Use2Line) end)
+                    pcall(function() if is_valid_uobj(dw.TextBlock_1Line) then t1 = format_safe_value(dw.TextBlock_1Line:GetText()) end end)
+                    log("    [%d] %s | IsShow=%s | count=%s | use2=%s | 1Line='%s' | GoalStr='%s' | GoalText='%s'",
+                        i, fn, is_show, cnt, use2,
+                        t1:gsub("\n", "\\n"), gstr:gsub("\n", "\\n"), gtxt:gsub("\n", "\\n"))
+                end
+            end
+        end
+    end
+end
+
+local function run_cutscene_snapshot(reason, include_schemas)
+    log(">>>>> START CUTSCENE & IN-GAME SNAPSHOT (reason=%s) <<<<<", tostring(reason))
+    safe_call(dump_section_input_and_locks)
+    safe_call(dump_section_all_dialogue_subsystems)
+    safe_call(dump_section_viewport_and_cutscene_widgets, include_schemas == true)
+    log(">>>>> END CUTSCENE & IN-GAME SNAPSHOT <<<<<")
+end
+
+if type(_G.ExecuteInGameThread) == "function" then
+    log("过场/进游诊断探查脚本已加载：进入游戏与过场聊天后按 F10 采集完整现场（含控件 Schema），按 F9 采集轻量快照。")
+
+    if type(_G.ExecuteInGameThreadWithDelay) == "function" then
+        ExecuteInGameThreadWithDelay(3000, function()
+            run_cutscene_snapshot("startup_delay_3s", false)
+        end)
+    elseif type(_G.ExecuteWithDelay) == "function" then
+        ExecuteWithDelay(3000, function()
+            ExecuteInGameThread(function()
+                run_cutscene_snapshot("startup_delay_3s", false)
             end)
         end)
     end
@@ -560,14 +539,14 @@ if type(_G.ExecuteInGameThread) == "function" then
         if Key.F10 then
             RegisterKeyBind(Key.F10, function()
                 ExecuteInGameThread(function()
-                    run_calibration_dump("hotkey_F10")
+                    run_cutscene_snapshot("hotkey_F10", true)
                 end)
             end)
         end
-        if Key.F11 then
-            RegisterKeyBind(Key.F11, function()
+        if Key.F9 then
+            RegisterKeyBind(Key.F9, function()
                 ExecuteInGameThread(function()
-                    safe_call(run_language_switch_probe)
+                    run_cutscene_snapshot("hotkey_F9", false)
                 end)
             end)
         end
@@ -575,6 +554,5 @@ if type(_G.ExecuteInGameThread) == "function" then
 end
 
 return {
-    run_calibration_dump = run_calibration_dump,
-    run_language_switch_probe = run_language_switch_probe,
+    run_cutscene_snapshot = run_cutscene_snapshot,
 }

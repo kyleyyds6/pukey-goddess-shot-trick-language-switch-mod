@@ -583,6 +583,241 @@ run_test("regression: native setting language change syncs source_language witho
     settings_ui.reset_state()
 end)
 
+-- 10. Task 8.2：原生设置修改原语言与当前目标语言撞车时自动互换目标语言并持久化
+run_test("task8.2: settings_ui auto-swaps target_language when new source collides with target", function()
+    language_bridge.reset_state()
+    settings_ui.reset_state()
+
+    local tmp_cfg = make_temp_path("auto_swap")
+    os.remove(tmp_cfg)
+
+    local mock = create_mock_language_backend(0) -- 初始 en
+    language_bridge.set_backend(mock.backend)
+    language_bridge.refresh_supported_languages()
+
+    local cfg = config.load({
+        path = tmp_cfg,
+        supported_languages = language_bridge.get_supported_codes(),
+        current_language = "en",
+    })
+    cfg.source_language = "en"
+    cfg.target_language = "zh-Hans"
+    config.save(tmp_cfg, cfg)
+
+    settings_ui.start(cfg, tmp_cfg)
+    settings_ui.set_startup_ready(true)
+
+    -- 玩家在原生系统设置中将原语言改为 zh-Hans（恰好等于当前 target_language）
+    settings_ui.sync_source_language_from_game("zh-Hans", "setting_menu_confirmed")
+    assert_eq(cfg.source_language, "zh-Hans", "source updated to zh-Hans")
+    assert_eq(cfg.target_language, "en", "target auto-swapped to previous source en")
+
+    -- 验证磁盘持久化一致
+    local reloaded = config.load({
+        path = tmp_cfg,
+        supported_languages = language_bridge.get_supported_codes(),
+        current_language = "zh-Hans",
+    })
+    assert_eq(reloaded.source_language, "zh-Hans", "persisted source=zh-Hans")
+    assert_eq(reloaded.target_language, "en", "persisted target=en")
+
+    -- 自愈场景：若原本已处于 source=zh-Hans, target=zh-Hans 撞车状态，再次确认 zh-Hans 时自动挑选不同语言 (ja)
+    cfg.source_language = "zh-Hans"
+    cfg.target_language = "zh-Hans"
+    settings_ui.sync_source_language_from_game("zh-Hans", "setting_menu_confirmed")
+    assert_eq(cfg.source_language, "zh-Hans", "source stays zh-Hans")
+    assert_eq(cfg.target_language, "ja", "self-healed target to distinct default ja")
+
+    os.remove(tmp_cfg)
+    language_bridge.set_backend(nil)
+    language_bridge.reset_state()
+    settings_ui.reset_state()
+end)
+
+-- 11. Task 8.3：隐藏缓存 WB_Setting 不误拦截 Q 键，且跨图后优先选取最新活跃 PlayerController
+run_test("task8.3: hidden cached WB_Setting does not suppress Q and cross-map picks newest PC", function()
+    language_bridge.reset_state()
+    input_manager.reset_state()
+
+    local mock = create_mock_language_backend(0)
+    mock.set_setting_open(false)
+    language_bridge.set_backend(mock.backend)
+
+    local hidden_setting_widget = {
+        IsValid = function() return true end,
+        GetFullName = function() return "WB_Setting_C /Engine/Transient.WB_Setting_C_1" end,
+        IsInViewport = function() return true end,
+        IsVisible = function() return false end,
+        GetVisibility = function() return 1 end, -- Collapsed
+    }
+    input_manager.set_setting_widgets_provider(function()
+        return { hidden_setting_widget }
+    end)
+    assert_eq(input_manager.is_setting_menu_active(), false, "hidden/collapsed cached WB_Setting must NOT block Q")
+
+    local visible_setting_widget = {
+        IsValid = function() return true end,
+        GetFullName = function() return "WB_Setting_C /Engine/Transient.WB_Setting_C_2" end,
+        IsInViewport = function() return true end,
+        IsVisible = function() return true end,
+        GetVisibility = function() return 4 end, -- SelfHitTestInvisible (visible)
+    }
+    input_manager.set_setting_widgets_provider(function()
+        return { hidden_setting_widget, visible_setting_widget }
+    end)
+    assert_eq(input_manager.is_setting_menu_active(), true, "actually visible WB_Setting still suppresses Q")
+
+    -- 跨地图 PlayerController 选择测试：优先选数组末尾（新关卡）且具备有效 PlayerInput 的本地 PC
+    local old_boot_pc = {
+        name = "BootPC",
+        IsValid = function() return true end,
+        GetFullName = function() return "BP_PlayerController_Boot_C /Game/Maps/Boot.Boot:PC_0" end,
+        IsLocalPlayerController = function() return true end,
+        PlayerInput = { IsValid = function() return false end },
+    }
+    local new_game_pc = {
+        name = "MainGamePC",
+        IsValid = function() return true end,
+        GetFullName = function() return "BP_PlayerController_Main_C /Game/Maps/Main.Main:PC_1" end,
+        IsLocalPlayerController = function() return true end,
+        PlayerInput = { IsValid = function() return true end },
+    }
+    input_manager.set_player_controllers_provider(function()
+        return { old_boot_pc, new_game_pc }
+    end)
+    local chosen = input_manager.get_local_player_controller()
+    assert_eq(chosen.name, "MainGamePC", "must choose active newest-map PC with valid PlayerInput")
+
+    input_manager.reset_state()
+    language_bridge.set_backend(nil)
+    language_bridge.reset_state()
+end)
+
+-- 12. Task 8.4：多 WorldSubsystem 场景准确命中活跃关卡的 BCS_DialogueSubsystem
+run_test("task8.4: select_active_dialogue_subsystem prefers visible active world over stale Boot world", function()
+    local stale_boot_sub = {
+        name = "BootSub",
+        IsValid = function() return true end,
+        GetFullName = function() return "BCS_DialogueSubsystem /Game/Bacchus/Maps/Boot.Boot:Sub_0" end,
+        IsDialogueVisible = function() return false end,
+        IsWaitingForNext = function() return false end,
+        CurrentDialogueText = "",
+    }
+    local active_cutscene_sub = {
+        name = "CutsceneSub",
+        IsValid = function() return true end,
+        GetFullName = function() return "BCS_DialogueSubsystem /Game/Bacchus/Maps/MainGame.MainGame:Sub_1" end,
+        IsDialogueVisible = function() return true end,
+        IsWaitingForNext = function() return true end,
+        CurrentDialogueText = "过场聊天台词",
+    }
+
+    local chosen, txt, waiting = dialogue_refresher.select_active_dialogue_subsystem({
+        stale_boot_sub,
+        active_cutscene_sub,
+    })
+    assert_eq(chosen.name, "CutsceneSub", "must choose active visible dialogue subsystem")
+    assert_eq(txt, "过场聊天台词", "extracts active dialogue text")
+    assert_eq(waiting, true, "extracts IsWaitingForNext from active subsystem")
+end)
+
+-- 13. 回归测试：优先使用 UE4SS v4 游戏线程原生 LoopInGameThreadWithDelay 与句柄取消，且已缓存 PC 走快路径
+run_test("regression: GameThread-native LoopInGameThreadWithDelay preferred over ExecuteWithDelay & cached PC fast path", function()
+    input_manager.reset_state()
+    settings_ui.reset_state()
+
+    local old_loop = _G.LoopInGameThreadWithDelay
+    local old_cancel = _G.CancelDelayedAction
+    local old_delay = _G.ExecuteWithDelay
+    local old_gt = _G.ExecuteInGameThread
+
+    local loop_calls = {}
+    local cancelled_handles = {}
+    local legacy_delay_calls = 0
+
+    _G.LoopInGameThreadWithDelay = function(ms, fn)
+        local handle = 100 + #loop_calls + 1
+        loop_calls[#loop_calls + 1] = { ms = ms, fn = fn, handle = handle }
+        return handle
+    end
+    _G.CancelDelayedAction = function(handle)
+        cancelled_handles[handle] = true
+        return true
+    end
+    _G.ExecuteWithDelay = function()
+        legacy_delay_calls = legacy_delay_calls + 1
+    end
+    _G.ExecuteInGameThread = function(fn)
+        fn()
+    end
+
+    local cfg = {
+        source_language = "zh-Hans",
+        target_language = "en",
+        keyboard_key = "Q",
+        gamepad_key = "Gamepad_LeftThumbstick",
+        debounce_ms = 200,
+        ignore_keyboard_in_setting_menu = true,
+        enable_settings_ui_integration = false,
+        debug_log = false,
+    }
+
+    input_manager.start(cfg, function() end)
+    settings_ui.start(cfg, make_temp_path("gt_loop"))
+
+    assert_eq(#loop_calls, 2, "both input_manager and settings_ui must use LoopInGameThreadWithDelay")
+    assert_eq(legacy_delay_calls, 0, "must NOT call cross-thread ExecuteWithDelay when LoopInGameThreadWithDelay exists")
+
+    -- 验证缓存 PC 快路径：首次查找读取 PlayerInput，后续轮询不再重复访问 PlayerInput 属性
+    local pi_reads = 0
+    local pc_obj = setmetatable({
+        IsValid = function() return true end,
+        GetFullName = function() return "BP_PlayerController_MainGame_C /Game/Maps/Main.Main:PC_1" end,
+        IsLocalPlayerController = function() return true end,
+    }, {
+        __index = function(_, k)
+            if k == "PlayerInput" then
+                pi_reads = pi_reads + 1
+                return { IsValid = function() return true end }
+            end
+        end,
+    })
+    input_manager.set_player_controllers_provider(function()
+        return { pc_obj }
+    end)
+
+    local first_pc = input_manager.get_local_player_controller()
+    assert_eq(first_pc, pc_obj, "first lookup returns pc_obj")
+    assert_true(pi_reads >= 1, "first lookup validates PlayerInput")
+    local reads_after_first = pi_reads
+
+    local second_pc = input_manager.get_local_player_controller()
+    assert_eq(second_pc, pc_obj, "second lookup returns cached pc_obj")
+    assert_eq(pi_reads, reads_after_first, "cached PC fast path must NOT re-read PlayerInput")
+
+    input_manager.stop()
+    settings_ui.stop()
+    assert_true(cancelled_handles[101] == true, "input_manager.stop cancels gamepad loop handle")
+    assert_true(cancelled_handles[102] == true, "settings_ui.stop cancels watcher loop handle")
+
+    _G.LoopInGameThreadWithDelay = old_loop
+    _G.CancelDelayedAction = old_cancel
+    _G.ExecuteWithDelay = old_delay
+    _G.ExecuteInGameThread = old_gt
+    input_manager.reset_state()
+    settings_ui.reset_state()
+end)
+
+-- 14. 回归测试：多字节中文/日文台词日志按 UTF-8 字符安全截断，避免产生非法 UTF-8 序列
+run_test("regression: dialogue_refresher.utf8_truncate preserves valid UTF-8 on CJK multi-byte lines", function()
+    local zh_2line = "（受罪孽诅咒之人啊。为了取回力量，\\n一口饮尽这灵魂吧。哪怕堕入深渊也不必回头。）"
+    local truncated = dialogue_refresher.utf8_truncate(zh_2line, 12)
+    assert_eq(truncated, "（受罪孽诅咒之人啊。为了", "truncates cleanly at UTF-8 char boundary")
+    assert_true(utf8.len(truncated) == 12, "truncated output must be valid UTF-8")
+    assert_eq(dialogue_refresher.utf8_truncate("short", 20), "short", "short ASCII unchanged")
+    assert_eq(dialogue_refresher.utf8_truncate("", 10), "", "empty string safe")
+end)
+
 print(string.format("\nSummary: %d passed, %d failed", passed, failed))
 if failed > 0 then
     os.exit(1)

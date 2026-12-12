@@ -13,17 +13,21 @@ local input_manager = {}
 local state = {
     started = false,
     stopped = false,
+    hooks_registered = false,
     cfg = nil,
     on_toggle = nil,
     last_trigger_ms = nil,
     prev_gamepad_down = false,
     poll_in_flight = false,
+    gamepad_loop_handle = nil,
     gamepad_error_logged = false,
     gamepad_ready_logged = false,
     cached_pc = nil,
     cached_gamepad_fkey = nil,
     clock_fn = nil,
     setting_menu_checker = nil,
+    setting_widgets_provider = nil,
+    player_controllers_provider = nil,
 }
 
 local function is_valid_uobj(obj)
@@ -51,23 +55,83 @@ function input_manager.set_setting_menu_checker(fn)
     state.setting_menu_checker = fn
 end
 
+function input_manager.set_setting_widgets_provider(fn)
+    state.setting_widgets_provider = fn
+end
+
+function input_manager.set_player_controllers_provider(fn)
+    state.player_controllers_provider = fn
+end
+
+function input_manager.invalidate_player_controller_cache()
+    state.cached_pc = nil
+    state.prev_gamepad_down = false
+end
+
 function input_manager.reset_state()
     state.started = false
     state.stopped = false
+    state.hooks_registered = false
     state.cfg = nil
     state.on_toggle = nil
     state.last_trigger_ms = nil
     state.prev_gamepad_down = false
     state.poll_in_flight = false
+    state.gamepad_loop_handle = nil
     state.gamepad_error_logged = false
     state.gamepad_ready_logged = false
     state.cached_pc = nil
     state.cached_gamepad_fkey = nil
     state.clock_fn = nil
     state.setting_menu_checker = nil
+    state.setting_widgets_provider = nil
+    state.player_controllers_provider = nil
 end
 
---- 检测系统设置菜单是否处于打开状态（主检 IsSettingMenuOpen，辅检活跃 WB_Setting 实例）
+local function is_widget_actually_visible(w)
+    if not is_valid_uobj(w) then
+        return false
+    end
+    local ok_fn, fn = pcall(function() return w:GetFullName() end)
+    if ok_fn and type(fn) == "string" and (fn:match("^[^ ]+ /Game/") or fn:match("Default__")) then
+        return false
+    end
+
+    local in_vp = false
+    pcall(function()
+        if w.IsInViewport then
+            in_vp = w:IsInViewport() == true
+        end
+    end)
+    if not in_vp then
+        return false
+    end
+
+    -- 必须同时满足实际可见（排除已关闭但仍缓存为 Collapsed=1 / Hidden=2 的 WB_Setting 实例）
+    local visible = true
+    pcall(function()
+        if w.IsVisible then
+            visible = w:IsVisible() == true
+        end
+    end)
+    if not visible then
+        return false
+    end
+
+    local vis_enum = nil
+    pcall(function()
+        if w.GetVisibility then
+            vis_enum = w:GetVisibility()
+        end
+    end)
+    if vis_enum == 1 or vis_enum == 2 then
+        return false
+    end
+
+    return true
+end
+
+--- 检测系统设置菜单是否处于实际打开且可见状态（主检 IsSettingMenuOpen，辅检视口内可见的 WB_Setting）
 function input_manager.is_setting_menu_active()
     if type(state.setting_menu_checker) == "function" then
         return state.setting_menu_checker() == true
@@ -77,21 +141,18 @@ function input_manager.is_setting_menu_active()
         return true
     end
 
-    if type(_G.FindAllOf) == "function" then
-        local ok, widgets = pcall(_G.FindAllOf, constants.CLASSES.SETTING_MENU_WIDGET)
-        if ok and widgets then
-            for _, w in ipairs(widgets) do
-                if is_valid_uobj(w) then
-                    local ok_v, in_vp = pcall(function()
-                        if w.IsInViewport then
-                            return w:IsInViewport()
-                        end
-                        return false
-                    end)
-                    if ok_v and in_vp == true then
-                        return true
-                    end
-                end
+    local widgets = nil
+    if type(state.setting_widgets_provider) == "function" then
+        widgets = state.setting_widgets_provider()
+    elseif type(_G.FindAllOf) == "function" then
+        local ok, found = pcall(_G.FindAllOf, constants.CLASSES.SETTING_MENU_WIDGET)
+        if ok then widgets = found end
+    end
+
+    if widgets then
+        for _, w in ipairs(widgets) do
+            if is_widget_actually_visible(w) then
+                return true
             end
         end
     end
@@ -161,28 +222,70 @@ function input_manager.process_gamepad_state(is_down)
     return false, "no_edge"
 end
 
-local function get_local_player_controller()
-    if is_valid_uobj(state.cached_pc) then
-        return state.cached_pc
+local function is_usable_player_controller(pc)
+    if not is_valid_uobj(pc) then
+        return false, false
+    end
+    local ok_fn, fn = pcall(function() return pc:GetFullName() end)
+    if ok_fn and type(fn) == "string" and fn:match("Default__") then
+        return false, false
     end
 
-    if type(_G.FindAllOf) == "function" then
-        local ok, pcs = pcall(_G.FindAllOf, constants.CLASSES.PLAYER_CONTROLLER_CLASS)
-        if ok and pcs then
-            for _, pc in ipairs(pcs) do
-                if is_valid_uobj(pc) then
-                    local is_local = true
-                    pcall(function()
-                        if pc.IsLocalPlayerController then
-                            is_local = pc:IsLocalPlayerController() == true
-                        end
-                    end)
-                    if is_local then
-                        state.cached_pc = pc
-                        return pc
-                    end
+    local is_local = true
+    pcall(function()
+        if pc.IsLocalPlayerController then
+            is_local = pc:IsLocalPlayerController() == true
+        end
+    end)
+    if not is_local then
+        return false, false
+    end
+
+    local has_input = false
+    pcall(function()
+        if pc.PlayerInput ~= nil then
+            has_input = is_valid_uobj(pc.PlayerInput)
+        end
+    end)
+    return true, has_input
+end
+
+function input_manager.get_local_player_controller()
+    -- 稳态快路径：已缓存的本地 PlayerController 若仍有效则直接返回（避免每 33ms 重复反射查询属性）；
+    -- 跨地图 LoadMap、新建 PlayerController 或 IsInputKeyDown 异常时会自动清缓存触发重扫。
+    if state.cached_pc ~= nil then
+        if is_valid_uobj(state.cached_pc) then
+            return state.cached_pc
+        end
+        state.cached_pc = nil
+    end
+
+    local pcs = nil
+    if type(state.player_controllers_provider) == "function" then
+        pcs = state.player_controllers_provider()
+    elseif type(_G.FindAllOf) == "function" then
+        local ok, found = pcall(_G.FindAllOf, constants.CLASSES.PLAYER_CONTROLLER_CLASS)
+        if ok then pcs = found end
+    end
+
+    if pcs then
+        -- 反向遍历优先选取最新关卡（LoadMap 后新创建的）且拥有有效 PlayerInput 的本地 PlayerController
+        local fallback_pc = nil
+        for i = #pcs, 1, -1 do
+            local pc = pcs[i]
+            local usable, has_input = is_usable_player_controller(pc)
+            if usable then
+                if has_input then
+                    state.cached_pc = pc
+                    return pc
+                elseif not fallback_pc then
+                    fallback_pc = pc
                 end
             end
+        end
+        if fallback_pc then
+            -- 尚未绑定 PlayerInput 的兜底控制器不锁死缓存，下轮轮询自动重新检测
+            return fallback_pc
         end
     end
 
@@ -220,7 +323,7 @@ local function poll_gamepad_once()
         return
     end
 
-    local pc = get_local_player_controller()
+    local pc = input_manager.get_local_player_controller()
     if not pc then
         state.prev_gamepad_down = false
         return
@@ -264,7 +367,7 @@ local function poll_gamepad_once()
     input_manager.process_gamepad_state(is_down == true)
 end
 
-local function schedule_gamepad_poll()
+local function schedule_gamepad_poll_legacy()
     if state.stopped then
         return
     end
@@ -284,8 +387,36 @@ local function schedule_gamepad_poll()
                 state.poll_in_flight = false
             end)
         end
-        schedule_gamepad_poll()
+        schedule_gamepad_poll_legacy()
     end)
+end
+
+local function start_gamepad_poll_loop()
+    if state.stopped then
+        return
+    end
+
+    local interval = constants.INPUT.GAMEPAD_POLL_INTERVAL_MS or 33
+    -- 优先使用 UE4SS v4 原生游戏线程定时循环，杜绝跨线程 ExecuteWithDelay -> ExecuteInGameThread 并发写 Lua 栈导致闪退
+    if type(_G.LoopInGameThreadWithDelay) == "function" then
+        local ok, handle = pcall(_G.LoopInGameThreadWithDelay, interval, function()
+            if state.stopped then
+                if state.gamepad_loop_handle ~= nil and type(_G.CancelDelayedAction) == "function" then
+                    pcall(_G.CancelDelayedAction, state.gamepad_loop_handle)
+                    state.gamepad_loop_handle = nil
+                end
+                return
+            end
+            pcall(poll_gamepad_once)
+        end)
+        if ok then
+            state.gamepad_loop_handle = handle
+            return
+        end
+        logger.warn("LoopInGameThreadWithDelay 启动手柄轮询失败，回退至兼容模式: %s", tostring(handle))
+    end
+
+    schedule_gamepad_poll_legacy()
 end
 
 local function register_keyboard_hotkey(kb_key)
@@ -346,6 +477,27 @@ function input_manager.start(cfg, on_toggle)
     end
 
     state.started = true
+
+    -- 跨地图（LoadMap）或新 PlayerController 创建时自动清理旧缓存，防止切图后失效
+    if not state.hooks_registered then
+        state.hooks_registered = true
+        if type(_G.NotifyOnNewObject) == "function" then
+            pcall(function()
+                _G.NotifyOnNewObject("/Script/Engine.PlayerController", function()
+                    input_manager.invalidate_player_controller_cache()
+                end)
+            end)
+        end
+        if type(_G.RegisterLoadMapPostHook) == "function" then
+            pcall(function()
+                _G.RegisterLoadMapPostHook(function()
+                    input_manager.invalidate_player_controller_cache()
+                    logger.debug("检测到 LoadMap 切图完成，已刷新 PlayerController 缓存")
+                end)
+            end)
+        end
+    end
+
     register_keyboard_hotkey(cfg.keyboard_key)
 
     if cfg.gamepad_key and cfg.gamepad_key ~= "" then
@@ -353,7 +505,7 @@ function input_manager.start(cfg, on_toggle)
             cfg.gamepad_key,
             constants.INPUT.GAMEPAD_POLL_INTERVAL_MS
         )
-        schedule_gamepad_poll()
+        start_gamepad_poll_loop()
     else
         logger.info("手柄语言切换热键已禁用（gamepad_key 为空）")
     end
@@ -363,6 +515,10 @@ end
 
 function input_manager.stop()
     state.stopped = true
+    if state.gamepad_loop_handle ~= nil and type(_G.CancelDelayedAction) == "function" then
+        pcall(_G.CancelDelayedAction, state.gamepad_loop_handle)
+        state.gamepad_loop_handle = nil
+    end
 end
 
 return input_manager

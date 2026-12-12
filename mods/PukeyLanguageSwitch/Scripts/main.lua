@@ -41,6 +41,22 @@ local M = {
     config_path = nil,
 }
 
+local function run_on_game_thread_after(delay_ms, fn)
+    if type(_G.ExecuteInGameThreadWithDelay) == "function" then
+        local ok = pcall(_G.ExecuteInGameThreadWithDelay, delay_ms, fn)
+        if ok then
+            return true
+        end
+    end
+    if type(_G.ExecuteWithDelay) == "function" and type(_G.ExecuteInGameThread) == "function" then
+        ExecuteWithDelay(delay_ms, function()
+            ExecuteInGameThread(fn)
+        end)
+        return true
+    end
+    return false
+end
+
 local function finish_bootstrap(config_path, used_live_game)
     local supported_codes = used_live_game and language_bridge.get_supported_codes() or nil
     local current_code = used_live_game and language_bridge.get_current_language_code() or nil
@@ -59,14 +75,11 @@ local function finish_bootstrap(config_path, used_live_game)
         language_bridge.restore_source_language_if_needed(cfg, "startup_restore")
 
         -- 延迟二次确认（防止 BootFlow 在子系统初次出现后稍晚覆盖 SystemData.sav 语言）
-        if type(_G.ExecuteWithDelay) == "function" and type(_G.ExecuteInGameThread) == "function" then
-            ExecuteWithDelay(1500, function()
-                ExecuteInGameThread(function()
-                    language_bridge.restore_source_language_if_needed(cfg, "startup_restore_confirm")
-                    settings_ui.set_startup_ready(true)
-                end)
-            end)
-        else
+        local scheduled = run_on_game_thread_after(1500, function()
+            language_bridge.restore_source_language_if_needed(cfg, "startup_restore_confirm")
+            settings_ui.set_startup_ready(true)
+        end)
+        if not scheduled then
             settings_ui.set_startup_ready(true)
         end
     else
@@ -112,13 +125,10 @@ local function wait_for_game_ready_and_boot(attempt, config_path)
         return
     end
 
-    if type(_G.ExecuteWithDelay) == "function" and type(_G.ExecuteInGameThread) == "function" then
-        ExecuteWithDelay(retry_ms, function()
-            ExecuteInGameThread(function()
-                wait_for_game_ready_and_boot(attempt + 1, config_path)
-            end)
-        end)
-    else
+    local scheduled = run_on_game_thread_after(retry_ms, function()
+        wait_for_game_ready_and_boot(attempt + 1, config_path)
+    end)
+    if not scheduled then
         finish_bootstrap(config_path, false)
     end
 end

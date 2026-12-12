@@ -61,35 +61,34 @@ mods/PukeyLanguageSwitch/
 
 ### 2. 语言切换与“重启恢复原语言”机制
 
-- **核心策略**：通过 `language_bridge.lua` 动态枚举运行时的 `SupportedLanguages`（而非硬编码固定索引，避免未来新增语言导致索引偏移），建立标准语言代码（如 `ja`、`en`、`zh-Hans`）与游戏内部索引的双向映射。
-- **临时切换与防污染方案**：
-  1. **主方案（优先探测 `PreviewLanguage`）**：实机反射校准确认 `PreviewLanguage(Index)` 是否在更新 `FInternationalization`、`LocalizeSystem` 及广播 `OnCultureChanged` / `OnGameUserSettingsUINeedsUpdate` 的同时跳过磁盘持久化。若满足，则热键切换直接调用 `PreviewLanguage` 实现纯内存会话切换。
-  2. **兼容方案（若 `PreviewLanguage` 刷新范围不完整）**：回退调用 `SetLanguageByIndex(Index)` 驱动完整游戏语言刷新，并阻止自动写回持久语言或保留 `config.ini` 中 `source_language` 为权威基准；同时在每次游戏启动完成用户设置初始化（`OnPostUserSettingsInitialized` / 标题初始化钩子）时，自动检查游戏当前语言是否与 `config.ini` 的 `source_language` 一致，不一致则立即切回 `source_language`。
-  3. **显式修改原语言**：仅当玩家在系统设置页显式更改“原语言”时，同时更新 `config.ini` 的 `source_language` 与游戏原生持久化语言设置。
-- **备选方案**：仅调用 `UKismetInternationalizationLibrary::SetCurrentCulture`。淘汰原因：本作文本基于 `DA_LocalizeTextData_*` 与 `Bacchus` 自定义 `LocalizeSystem`，单独改 UE 引擎层 Culture 无法保证 `BCS_UserSettingsSubsystem` 内部语言索引与 `OnCultureChanged` 监听链路同步更新。
+- **核心策略**：通过 `language_bridge.lua` 动态枚举运行时的 `Default__BCS_DeveloperSettings_UserSettings.SupportedLanguages`（实机已确认共 15 种语言，不依赖硬编码固定索引，避免未来新增语言导致索引偏移），建立标准语言代码（如 `en`、`ja`、`zh-Hans` 等）与游戏内部 0-based 索引的双向映射。
+- **临时切换与防污染方案（已实机校准）**：
+  1. 实机反射已确认 `PreviewLanguage` 未暴露为反射 UFunction，`BCS_UserSettingsSubsystem:SetLanguageByIndex(Index)` 会立即更新 `GetCurrentLanguageIndex()`、UE 文化环境与 `FText` 解析结果，同时落盘 `SystemData.sav`。
+  2. 因此采用 `SetLanguageByIndex(Index)` 执行会话内切换，并在每次游戏启动完成用户设置初始化后，自动检查游戏当前语言是否与 `config.ini` 的 `source_language` 一致，不一致则立即切回 `source_language`（辅以延迟二次确认防止 `BootFlow` 晚于子系统创建加载存档）。
+  3. **显式修改原语言与防撞车自动互换**：通过原生设置状态观察器（弥补 C++ 内部直调绕过 `ProcessEvent` 的情况）监听玩家在系统设置页确认的新原语言，同步更新 `config.ini` 的 `source_language`；若新原语言恰好等于当前 `target_language`，自动将 `target_language` 互换为修改前的 `source_language`（若不可用则回退为 `pick_default_target_language`），并同时持久化到 `config.ini`，防止意外落入 `source == target` 导致热键失效。
+- **备选方案**：仅调用 `UKismetInternationalizationLibrary::SetCurrentCulture`。淘汰原因：单独改 UE 引擎层 Culture 无法保证 `BCS_UserSettingsSubsystem` 内部语言索引与 `OnCultureChanged` 监听链路同步更新。
 
 ### 3. PC 键盘（`Q`）与手柄（`L3`）双端输入检测与冲突规避
 
 - **键盘通道**：使用 UE4SS 原生 `RegisterKeyBind(Key[cfg.keyboard_key], cb)` 监听键盘按键；在回调中统一通过 `ExecuteInGameThread` 投递到游戏线程执行切换，防止跨线程访问 UObject 引发崩溃。
 - **手柄通道**：UE4SS 的 `RegisterKeyBind` 基于键盘虚拟键码，不直接支持手柄按键。因此设计专门的手柄边沿检测循环：
-  - 使用低开销异步轮询（如每 `33ms` 调度一次 `ExecuteInGameThread` 检查当前有效 `PlayerController`）读取 `IsInputKeyDown(FKey(cfg.gamepad_key))`（默认 `Gamepad_LeftThumbstick`）或 `WasInputKeyJustPressed`，在状态由 `false -> true` 跳变时触发一次切换。
-  - 若运行环境使用 Steam Input 且实机验证发现 Steam Input 消费/屏蔽了 UE 原生 `Gamepad_LeftThumbstick` 事件，将在验证阶段补充评估在 `UPlayerInput` 层监听或提供 Steam Input 透传配置说明（避免盲目引入 C++ 原生 DLL 维护成本）。
+  - 优先使用 UE4SS v4 原生游戏线程定时循环 `LoopInGameThreadWithDelay`（每 `33ms` 直接在 `GameThread` 执行，`stop()` 时通过 `CancelDelayedAction` 取消句柄；所有延迟回调优先使用 `ExecuteInGameThreadWithDelay`，仅在旧版 UE4SS 缺失该 API 时回退），从根源避免跨线程 `ExecuteWithDelay -> ExecuteInGameThread` 并发操作同一 `lua_State` 导致的栈破坏闪退。
+  - 构造 `{ KeyName = FName(cfg.gamepad_key) }`（注意 UE4SS v4 中 `FName` 为可调用 userdata/table，不可用 `type == "function"` 判断），调用当前有效本地 `PlayerController` 的 `IsInputKeyDown` 并在 `false -> true` 上升沿触发一次切换。
+  - **跨关卡与过场聊天输入稳健性**：在 `LoadMap` 切图（`RegisterLoadMapPostHook`）或新建 `PlayerController`（`NotifyOnNewObject("/Script/Engine.PlayerController")`）时主动清理旧关卡缓存并反向遍历选取最新活跃世界的本地 `PlayerController`（含有效 `PlayerInput`）；稳态下已缓存的有效 `PlayerController` 走快路径仅校验 `IsValid()`，大幅降低每帧反射开销。
 - **冲突保护与防抖**：
-  - 针对 `UINavigation.ini` 中 `Q -> IA_MenuPrevious` 冲突：在触发前检测 `IsSettingMenuOpen()` 及活跃 `WB_Setting` 实例状态。当 `ignore_keyboard_in_setting_menu=true` 且设置菜单处于打开状态时，忽略键盘 `Q` 触发，让设置页标签切换不受影响。
-  - 统一时间戳防抖（`debounce_ms`，默认 `200ms`）与按下边沿锁存，杜绝长按连发或键盘/手柄误触抖动。
+  - 针对 `UINavigation.ini` 中 `Q -> IA_MenuPrevious` 冲突：触发前优先以 `BCS_UserSettingsSubsystem:IsSettingMenuOpen()` 为准；辅检 `WB_Setting` 实例时必须同时校验**位于视口中且处于可见状态**（排除已关闭但仍缓存/隐藏在视口中的 `WB_Setting` 实例误拦截键盘 `Q`）。
+  - 统一时间戳防抖（`debounce_ms`，默认 `200ms`）与按下边沿锁存，杜绝长按连发或键盘/手柄误触抖动；当热键因 `same_language` / `setting_menu_open` / `debounced` 被拦截时记录可排查日志。
 
-### 4. 对话中当前台词即时刷新方案
+### 4. 对话中与过场聊天当前台词即时刷新方案
 
-采用 **“Hook 捕获当前上下文 + 按新语言重查并原地覆写”** 的两阶段设计（`dialogue_refresher.lua`）：
+采用 **“Hook 捕获上下文 + 多世界活跃子系统定位 + 全类型对话控件原地覆写”** 设计（`dialogue_refresher.lua`）：
 
 1. **展示上下文捕获**：
-   - 在启动时 Hook 对话子系统关键函数（优先探查 `HandleDialogueRequest`、`ChangeCurrentDialogueTextForRequest`、`ChangeCurrentDialogueText`、`ShowChoiceDialogueText`）及 `LocalizeSystem` 的取文本入口（`GetLocalizedText` / `LocalizeText`）。
-   - 记录当前正在显示的台词元数据：请求 ID（`DialogueRequestId`）、`BCS_DialogueRequest` 引用/副本、关联的数据表/行键（如 `DataAsset` + `RowName` 或文本 Key），以及该句台词是否已完成逐字展开（通过 `OnFinishDialogueTextAnimation*` / `OnDialogueTextRevealedForRequest` 跟踪）。
-2. **切换时原地重刷**：
-   - 语言切换完成后，先调用游戏广播/刷新链路更新所有常规可见 UI；
-   - 若 `DialogueSubsystem:IsDialogueVisible()` 为真且存在有效的当前台词上下文，则按新语言重新调用 `LocalizeSystem`（或按语言列 `LocalizedText_EN` / `LocalizedText_JP` / `LocalizedText_ZH_CN` 读取缓存的 `BCS_LocalizedTextDataRow`）取得新译文；
-   - 通过 `ChangeCurrentDialogueTextForRequest`（或直接更新对话框 Widget 中 `BCS_FitTextBlock` 的显示文本）原地替换当前台词；若该句原本已展示完毕，调用 `RequestCompleteDialogueTextReveal` 使其立刻完整呈现，避免重新触发打字机动画和音效，且不递增对话进度或重新触发配音。
-   - 若当前有可见分支选项（`ShowChoiceDialogueText`），同理按缓存键重刷选项文案。
+   - 启动时 Hook `BCS_LocalizedTextSubsystem:GetLocalizedText` 与 `BCS_DialogueSubsystem` 关键函数（`ChangeCurrentDialogueText*`、`ChangeCurrentDialogueForRequest`、`NotifyDialogueTextRevealed`、`BroadcastFinishDialogueTextAnimation*`）、`BCS_DialogueTextWidget:HandleDialogueRequest` 及分支选项函数（`BCS_ChoiceListWidget:SetChoices`、`WB_Choise_C:ChobiSetChoices`、`ShowChoiceDialogueText`），建立译文反查键缓存并跟踪逐字展开状态。
+2. **多世界子系统定位与全类型过场对话原地重刷**：
+   - 语言切换后，先广播 `OnGameUserSettingsUINeedsUpdate`；随后遍历 `FindAllOf("BCS_DialogueSubsystem")`（而非单一 `FindFirstOf`，避免切图后误读旧 `Boot` 世界子系统），定位当前活跃世界（`IsDialogueVisible() == true` 且非空台词）的 `BCS_DialogueSubsystem`。
+   - 刷新全部活跃运行期 `WB_MainGame_DialogueText_C`（调用 `OnChangedCulture` 切换字体，按单/双行原地更新 `Goal String` 与 `TextBlock_*`，已展开保持等待确认不跳句不重播语音，展开中调用 `CompleteTextReveal()` 完整呈现）。
+   - 实机过场对话（含双行剧情台词与 2~4 项分支选项）已验证通过多世界 `BCS_DialogueSubsystem` + 全部运行期 `BCS_DialogueTextWidget` + `BCS_ChoiceListWidget` / `WB_Choise_C` 原地刷新覆盖，且调试日志对长中文/日文台词按 UTF-8 字符边界截断避免 `bad conversion` 告警。
 3. **安全降级**：若当前文本无可用本地化键（如特殊硬编码文本）或重刷调用失败，记录 `DEBUG`/`WARN` 日志并保持原文本不被清空，后续新台词自然采用新语言。
 
 ### 5. 原生「系统设置 -> 语言」界面注入与降级策略

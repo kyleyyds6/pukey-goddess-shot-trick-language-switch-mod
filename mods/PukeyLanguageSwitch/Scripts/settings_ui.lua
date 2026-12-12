@@ -23,6 +23,7 @@ local state = {
     hooks_registered = false,
     watcher_started = false,
     watcher_in_flight = false,
+    watcher_loop_handle = nil,
     stopped = false,
     degraded = false,
     startup_ready = false,
@@ -442,20 +443,46 @@ function settings_ui.step_target_language(delta, deps)
 end
 
 --- 同步原生系统设置修改的「原语言」到 config.ini 与会话基线
+--- 若新原语言与当前目标语言相同，自动将目标语言互换为修改前的原语言（或默认不同支持语言）防止快捷键失效
 function settings_ui.sync_source_language_from_game(new_code, reason, deps)
     deps = deps or {}
     if not state.cfg or type(new_code) ~= "string" or new_code == "" then
         return false, "invalid_args"
     end
 
-    if state.cfg.source_language == new_code then
-        language_bridge.set_session_on_source()
+    local old_source = state.cfg.source_language
+    local source_changed = (old_source ~= new_code)
+    local target_swapped = false
+
+    state.cfg.source_language = new_code
+    language_bridge.set_session_on_source()
+
+    -- 防同语言撞车：若新原语言恰好等于当前目标语言，自动将目标语言互换为旧原语言或默认不同支持语言
+    if state.cfg.target_language == new_code then
+        local new_target = nil
+        if type(old_source) == "string" and old_source ~= "" and old_source ~= new_code then
+            if language_bridge.get_index_by_code(old_source) ~= nil then
+                new_target = old_source
+            end
+        end
+        if not new_target then
+            new_target = config.pick_default_target_language(new_code, language_bridge.get_supported_codes())
+        end
+        if new_target and new_target ~= new_code then
+            state.cfg.target_language = new_target
+            target_swapped = true
+            logger.info(
+                "原语言修改为 '%s' 与当前目标语言相同，已自动将目标语言互换为 '%s' 以防止快捷键失效",
+                new_code,
+                new_target
+            )
+        end
+    end
+
+    if not source_changed and not target_swapped then
         return true, "unchanged"
     end
 
-    local old_source = state.cfg.source_language
-    state.cfg.source_language = new_code
-    language_bridge.set_session_on_source()
     language_bridge.mark_user_interacted()
 
     local save_fn = deps.save_config or config.save
@@ -464,10 +491,11 @@ function settings_ui.sync_source_language_from_game(new_code, reason, deps)
         logger.warn("同步原语言到 config.ini 失败: %s", tostring(err_save))
     end
 
-    logger.info("系统设置页已同步更新原语言 (%s): %s -> %s",
+    logger.info("系统设置页已同步更新原语言 (%s): %s -> %s (target=%s)",
         tostring(reason or "native_setting"),
         tostring(old_source),
-        new_code
+        new_code,
+        tostring(state.cfg.target_language)
     )
 
     for key, rec in pairs(state.injected_widgets) do
@@ -655,6 +683,22 @@ function settings_ui.handle_component_focused(component, deps)
     return false
 end
 
+local function run_on_game_thread_after(delay_ms, fn)
+    if type(_G.ExecuteInGameThreadWithDelay) == "function" then
+        local ok = pcall(_G.ExecuteInGameThreadWithDelay, delay_ms, fn)
+        if ok then
+            return true
+        end
+    end
+    if type(_G.ExecuteWithDelay) == "function" and type(_G.ExecuteInGameThread) == "function" then
+        ExecuteWithDelay(delay_ms, function()
+            ExecuteInGameThread(fn)
+        end)
+        return true
+    end
+    return false
+end
+
 local function safe_register_hook(func_path, callback)
     if type(_G.RegisterHook) ~= "function" then
         return false
@@ -727,21 +771,13 @@ local function register_runtime_hooks()
     end
 
     safe_register_hook(constants.HOOKS.SETTING_MENU_DECIDE, function()
-        if type(_G.ExecuteWithDelay) == "function" and type(_G.ExecuteInGameThread) == "function" then
-            ExecuteWithDelay(50, function()
-                ExecuteInGameThread(sync_after_commit)
-            end)
-        else
+        if not run_on_game_thread_after(50, sync_after_commit) then
             sync_after_commit()
         end
     end)
 
     safe_register_hook(constants.HOOKS.SETTING_VM_COMMIT, function()
-        if type(_G.ExecuteWithDelay) == "function" and type(_G.ExecuteInGameThread) == "function" then
-            ExecuteWithDelay(50, function()
-                ExecuteInGameThread(sync_after_commit)
-            end)
-        else
+        if not run_on_game_thread_after(50, sync_after_commit) then
             sync_after_commit()
         end
     end)
@@ -760,15 +796,12 @@ local function register_runtime_hooks()
                 end
                 local cn = safe_class_name(widget)
                 if cn:find("WB_Setting.WB_Setting_C", 1, true) then
-                    if type(_G.ExecuteWithDelay) == "function" and type(_G.ExecuteInGameThread) == "function" then
-                        ExecuteWithDelay(200, function()
-                            ExecuteInGameThread(function()
-                                if is_valid_uobj(widget) then
-                                    settings_ui.try_inject_into_widget(widget)
-                                end
-                            end)
-                        end)
-                    else
+                    local scheduled = run_on_game_thread_after(200, function()
+                        if is_valid_uobj(widget) then
+                            settings_ui.try_inject_into_widget(widget)
+                        end
+                    end)
+                    if not scheduled then
                         settings_ui.try_inject_into_widget(widget)
                     end
                 end
@@ -908,7 +941,7 @@ function settings_ui.poll_native_language_sync(deps)
     return false, "unchanged"
 end
 
-local function schedule_native_language_watcher()
+local function schedule_native_language_watcher_legacy()
     if state.stopped then
         return
     end
@@ -926,8 +959,33 @@ local function schedule_native_language_watcher()
                 state.watcher_in_flight = false
             end)
         end
-        schedule_native_language_watcher()
+        schedule_native_language_watcher_legacy()
     end)
+end
+
+local function start_native_language_watcher()
+    if state.stopped then
+        return
+    end
+    -- 优先使用 UE4SS v4 游戏线程原生定时循环，避免与手柄轮询发生跨线程 Lua 状态并发冲突
+    if type(_G.LoopInGameThreadWithDelay) == "function" then
+        local ok, handle = pcall(_G.LoopInGameThreadWithDelay, NATIVE_SYNC_POLL_MS, function()
+            if state.stopped then
+                if state.watcher_loop_handle ~= nil and type(_G.CancelDelayedAction) == "function" then
+                    pcall(_G.CancelDelayedAction, state.watcher_loop_handle)
+                    state.watcher_loop_handle = nil
+                end
+                return
+            end
+            pcall(settings_ui.poll_native_language_sync)
+        end)
+        if ok then
+            state.watcher_loop_handle = handle
+            return
+        end
+        logger.warn("LoopInGameThreadWithDelay 启动原生语言观察器失败，回退至兼容模式: %s", tostring(handle))
+    end
+    schedule_native_language_watcher_legacy()
 end
 
 function settings_ui.set_startup_ready(ready)
@@ -953,6 +1011,7 @@ function settings_ui.reset_state()
     state.hooks_registered = false
     state.watcher_started = false
     state.watcher_in_flight = false
+    state.watcher_loop_handle = nil
     state.stopped = false
     state.degraded = false
     state.startup_ready = false
@@ -981,10 +1040,18 @@ function settings_ui.start(cfg, config_path)
     register_runtime_hooks()
     if not state.watcher_started then
         state.watcher_started = true
-        schedule_native_language_watcher()
+        start_native_language_watcher()
     end
     logger.info("系统设置集成模块已就绪 (ui_integration=%s)", tostring(cfg.enable_settings_ui_integration == true))
     return true
+end
+
+function settings_ui.stop()
+    state.stopped = true
+    if state.watcher_loop_handle ~= nil and type(_G.CancelDelayedAction) == "function" then
+        pcall(_G.CancelDelayedAction, state.watcher_loop_handle)
+        state.watcher_loop_handle = nil
+    end
 end
 
 return settings_ui

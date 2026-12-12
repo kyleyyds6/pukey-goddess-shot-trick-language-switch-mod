@@ -113,6 +113,35 @@ function dialogue_refresher.utf8_char_count(str)
     return count
 end
 
+--- 按 UTF-8 字符边界安全截断字符串（防止 :sub 截断多字节中文导致 UE4SS print 报错 bad conversion）
+function dialogue_refresher.utf8_truncate(str, max_chars)
+    if type(str) ~= "string" or str == "" then
+        return ""
+    end
+    local limit = tonumber(max_chars) or 60
+    if limit <= 0 then
+        return ""
+    end
+    if type(utf8) == "table" and type(utf8.offset) == "function" then
+        local ok, byte_pos = pcall(utf8.offset, str, limit + 1)
+        if ok and byte_pos then
+            return str:sub(1, byte_pos - 1)
+        elseif ok then
+            return str
+        end
+    end
+    local count = 0
+    local out = {}
+    for ch in str:gmatch("[%z\1-\127\194-\244][\128-\191]*") do
+        count = count + 1
+        if count > limit then
+            break
+        end
+        out[count] = ch
+    end
+    return table.concat(out)
+end
+
 --- 按 WB_MainGame_DialogueText_C 规则拆分单行 / 双行文本
 function dialogue_refresher.split_dialogue_lines(text)
     if type(text) ~= "string" then
@@ -231,7 +260,7 @@ function dialogue_refresher.register_hooks()
             "捕获对话更新: req_id=%s, key=%s, text='%s'",
             tostring(state.current_request_id),
             tostring(state.last_matched_key or "<ftext>"),
-            state.last_dialogue_text:gsub("\n", "\\n"):sub(1, 80)
+            dialogue_refresher.utf8_truncate(state.last_dialogue_text:gsub("\n", "\\n"), 40)
         )
     end
 
@@ -428,14 +457,17 @@ function dialogue_refresher.refresh_dialogue_widget(widget, opts)
         end
 
         if new_str == old_goal_str then
-            logger.debug("台词文本未随文化变化（可能为硬编码/非本地化文本），已保持安全显示: '%s'", new_str:sub(1, 50))
+            logger.debug(
+                "台词文本未随文化变化（可能为硬编码/非本地化文本），已保持安全显示: '%s'",
+                dialogue_refresher.utf8_truncate(new_str:gsub("\n", "\\n"), 30)
+            )
             return true, "unchanged_safe"
         end
 
         logger.debug("对话框台词已原地刷新 (was_complete=%s, 2line=%s): '%s'",
             tostring(was_complete),
             tostring(use2line),
-            new_str:gsub("\n", "\\n"):sub(1, 60)
+            dialogue_refresher.utf8_truncate(new_str:gsub("\n", "\\n"), 36)
         )
         return true, was_complete and "refreshed_complete" or "refreshed_revealing"
     end)
@@ -543,6 +575,68 @@ local function refresh_global_ui_notifications()
     end)
 end
 
+--- 从全部 BCS_DialogueSubsystem 实例中定位当前活跃世界（解决 LoadMap 切图后多 WorldSubsystem 问题）
+function dialogue_refresher.select_active_dialogue_subsystem(subs)
+    if type(subs) ~= "table" or #subs == 0 then
+        return nil, "", false
+    end
+
+    local best_sub = nil
+    local best_text = ""
+    local best_waiting = false
+    local best_score = -1
+
+    for i = #subs, 1, -1 do
+        local sub = subs[i]
+        if is_valid_uobj(sub) then
+            local ok_fn, fn = pcall(function() return sub:GetFullName() end)
+            if not (ok_fn and type(fn) == "string" and fn:match("Default__")) then
+                local visible = false
+                local waiting = false
+                local txt = ""
+                pcall(function()
+                    if sub.IsDialogueVisible then
+                        visible = sub:IsDialogueVisible() == true
+                    end
+                end)
+                pcall(function()
+                    if sub.IsWaitingForNext then
+                        waiting = sub:IsWaitingForNext() == true
+                    end
+                end)
+                pcall(function()
+                    txt = safe_to_string(sub.CurrentDialogueText)
+                    if txt == "" and sub.GetCurrentDialogueRequest then
+                        local req = sub:GetCurrentDialogueRequest()
+                        if req then
+                            txt = safe_to_string(req.Text)
+                        end
+                    end
+                end)
+
+                -- 评分优先级：可见且有台词(3) > 有台词(2) > 仅可见(1) > 最新世界的有效实例(0)
+                local score = 0
+                if visible and txt ~= "" then
+                    score = 3
+                elseif txt ~= "" then
+                    score = 2
+                elseif visible then
+                    score = 1
+                end
+
+                if score > best_score then
+                    best_score = score
+                    best_sub = sub
+                    best_text = txt
+                    best_waiting = waiting
+                end
+            end
+        end
+    end
+
+    return best_sub, best_text, best_waiting
+end
+
 --- 语言切换完成后的统一刷新入口
 function dialogue_refresher.refresh_on_language_switch(switch_info)
     local new_culture = switch_info and switch_info.to_code or nil
@@ -550,25 +644,20 @@ function dialogue_refresher.refresh_on_language_switch(switch_info)
     -- 1. 驱动全局 UI 刷新通知
     refresh_global_ui_notifications()
 
-    -- 2. 读取当前活跃 BCS_DialogueSubsystem 状态
+    -- 2. 遍历全部 BCS_DialogueSubsystem，定位当前活跃世界的对话状态
     local dsub = nil
     local fallback_text = ""
     local is_waiting_for_next = false
-    if type(_G.FindFirstOf) == "function" then
+    if type(_G.FindAllOf) == "function" then
+        pcall(function()
+            local all_subs = _G.FindAllOf(constants.CLASSES.DIALOGUE_SUBSYSTEM)
+            dsub, fallback_text, is_waiting_for_next = dialogue_refresher.select_active_dialogue_subsystem(all_subs)
+        end)
+    elseif type(_G.FindFirstOf) == "function" then
         pcall(function()
             local found = _G.FindFirstOf(constants.CLASSES.DIALOGUE_SUBSYSTEM)
             if is_valid_uobj(found) then
-                dsub = found
-                if dsub.IsWaitingForNext then
-                    is_waiting_for_next = dsub:IsWaitingForNext() == true
-                end
-                fallback_text = safe_to_string(dsub.CurrentDialogueText)
-                if fallback_text == "" and dsub.GetCurrentDialogueRequest then
-                    local req = dsub:GetCurrentDialogueRequest()
-                    if req then
-                        fallback_text = safe_to_string(req.Text)
-                    end
-                end
+                dsub, fallback_text, is_waiting_for_next = dialogue_refresher.select_active_dialogue_subsystem({ found })
             end
         end)
     end
